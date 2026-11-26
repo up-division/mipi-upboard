@@ -1,0 +1,55 @@
+--- a/max9x/serdes.h
++++ b/max9x/serdes.h
+@@ -3,6 +3,9 @@
+  *
+  * Copyright (c) 2018-2020 D3 Engineering.  All rights reserved.
+  *
++ * Modified 2026 by AAEON Technology Inc. for UP Xtreme PTL (IPU7, MAX96724 + ISX031):
++ * fields for hot-plug tracking and default multi-link routing.
++ *
+  * This program is free software; you can redistribute it and/or modify it
+  * under the terms and conditions of the GNU General Public License,
+  * version 2, as published by the Free Software Foundation.
+@@ -21,6 +24,8 @@
+ #ifndef _SERDES_H_
+ #define _SERDES_H_
+ 
++#include <linux/bitfield.h>
++#include <linux/workqueue.h>
+ #include <linux/acpi.h>
+ #include <linux/bitops.h>
+ #include <linux/types.h>
+@@ -228,6 +233,9 @@
+ struct max9x_serdes_serial_link {
+ 	bool enabled;
+ 	bool detected;
++	bool present;		/* DES: a serializer is locked and initialized on this link */
++	bool locked;		/* DES hot-plug: link lock state from the last poll */
++	unsigned int lock_count; /* DES hot-plug: consecutive polls with link locked */
+ 	struct regulator *poc_regulator; /* feeds the serializer, imager */
+ 	bool regulator_enabled;
+ 	struct {
+@@ -284,11 +292,23 @@
+ 	int isolated_link;
+ 	int selected_link;
+ 	bool external_refclk_enable;
++
++	/* Hot-plug: SER hardware reachable; GPIO state replayed after a reconnect */
++	bool hw_present;
++	bool gpio_chip_added;
++	unsigned long gpio_out_mask;	/* lines configured as outputs */
++	unsigned long gpio_val_mask;	/* last value written to each output line */
++
++	/* Hot-plug: DES link polling */
++	struct delayed_work hotplug_work;
++	bool hotplug_running;
+ };
+ 
+ int max9x_serdes_mhz_to_rate(struct max9x_serdes_rate_table *table, int len, unsigned int freq_mhz);
+ struct max9x_common *max9x_sd_to_common(struct v4l2_subdev *sd);
+ struct max9x_common *max9x_client_to_common(struct i2c_client *client);
++int max9x_ser_reconnect(struct max9x_common *common);
++void max9x_ser_disconnect(struct max9x_common *common);
+ 
+ enum max9x_element_type {
+ 	MAX9X_SERIAL_LINK = 0,

@@ -1,0 +1,45 @@
+--- a/ipu7/ipu7-isys-video.c
++++ b/ipu7/ipu7-isys-video.c
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (C) 2013 - 2025 Intel Corporation
++ *
++ * Modified 2026 by AAEON Technology Inc. for UP Xtreme PTL (IPU7, MAX96724 + ISX031):
++ * report SMPTE170M colorimetry for YUV formats.
+  */
+ 
+ #include <linux/align.h>
+@@ -238,10 +241,28 @@
+ 			      &f->fmt.pix.bytesperline, &f->fmt.pix.sizeimage);
+ 
+ 	f->fmt.pix.field = V4L2_FIELD_NONE;
+-	f->fmt.pix.colorspace = V4L2_COLORSPACE_RAW;
+-	f->fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+-	f->fmt.pix.quantization = V4L2_QUANTIZATION_DEFAULT;
+-	f->fmt.pix.xfer_func = V4L2_XFER_FUNC_DEFAULT;
++
++	switch (f->fmt.pix.pixelformat) {
++	case V4L2_PIX_FMT_UYVY:
++	case V4L2_PIX_FMT_YUYV:
++	case V4L2_PIX_FMT_NV12:
++	case V4L2_PIX_FMT_NV16:
++		/*
++		 * Already ISP-processed YUV (e.g. GMSL ISX031 modules): report a
++		 * real colorspace so userspace such as GStreamer can negotiate it.
++		 */
++		f->fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
++		f->fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_601;
++		f->fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
++		f->fmt.pix.xfer_func = V4L2_XFER_FUNC_709;
++		break;
++	default:
++		f->fmt.pix.colorspace = V4L2_COLORSPACE_RAW;
++		f->fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++		f->fmt.pix.quantization = V4L2_QUANTIZATION_DEFAULT;
++		f->fmt.pix.xfer_func = V4L2_XFER_FUNC_DEFAULT;
++		break;
++	}
+ }
+ 
+ static int ipu7_isys_vidioc_try_fmt_vid_cap(struct file *file, void *fh,

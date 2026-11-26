@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 AAEON Technology Inc.
+
+[Unit]
+Description=Load the GMSL camera drivers (UP Xtreme PTL)
+After=systemd-udevd.service systemd-modules-load.service local-fs.target
+ConditionKernelCommandLine=!gmsl.noload
+ConditionPathExists=!/etc/gmsl/disable
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/gmsl/bin/gmsl_camera.sh load --boot
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,628 @@
+--- a/max9x/serdes.c
++++ b/max9x/serdes.c
+@@ -4,6 +4,10 @@
+  * Copyright (c) 2018-2020 D3 Engineering.  All rights reserved.
+  * Copyright (c) 2023, Define Design Deploy Corp.  All rights reserved.
+  *
++ * Modified 2026 by AAEON Technology Inc. for UP Xtreme PTL (IPU7, MAX96724 + ISX031):
++ * GMSL2 3 Gbps link rate, MAX96717 device id, array bounds checks,
++ * default multi-link routing (des_num_routes, des_src_stream) and hot-plug support.
++ *
+  * This program is free software; you can redistribute it and/or modify it
+  * under the terms and conditions of the GNU General Public License,
+  * version 2, as published by the Free Software Foundation.
+@@ -116,9 +120,9 @@
+ 		.chip_type = MAX9295,
+ 		.get_max9x_ops = max9x_get_ops,
+ 	},
+-	/*need to check dev_id and others when used*/
++	/* MAX96717F (Sensing SG3S-ISX031C-GMSL2F) reports DEV_ID 0xC8 */
+ 	[MAX96717] = {
+-		.dev_id = 0x91,
++		.dev_id = 0xC8,
+ 		.rev_reg = 0xE,
+ 		.serdes_type = MAX9X_SERIALIZER,
+ 		.chip_type = MAX96717,
+@@ -257,7 +261,7 @@
+ 	ser_serial_link = &ser_pdata->serial_links[0];
+ 	ser_serial_link->link_id = 0;
+ 	ser_serial_link->link_type = MAX9X_LINK_TYPE_GMSL2;
+-	ser_serial_link->rx_freq_mhz = 6000;
++	ser_serial_link->rx_freq_mhz = 3000; /* SG3S-ISX031C-GMSL2F (MAX96717F) is 3 Gbps only */
+ 	ser_serial_link->tx_freq_mhz = 187;
+ 
+ 	ser_pdata->num_video_pipes = 1;
+@@ -313,6 +317,15 @@
+ 	snprintf(sen_pdata->suffix, sizeof(sen_pdata->suffix), "%s", suffix);
+ }
+ 
++/*
++ * Stream ID the serializer tags its video with: 2 = pipe Z (MAX96717, as on the
++ * Sensing SG3S-ISX031C-GMSL2F), 0 = pipe X (MAX9295). The deserializer pipe must
++ * select the same ID or it never gets VIDEO_LOCK.
++ */
++static unsigned int des_src_stream = 2;
++module_param(des_src_stream, uint, 0444);
++MODULE_PARM_DESC(des_src_stream, "Serializer stream ID selected by each deserializer video pipe (default 2 = pipe Z)");
++
+ static void *parse_serdes_pdata(struct device *dev)
+ {
+ 	/*
+@@ -356,12 +369,12 @@
+ 
+ 		serial_link->link_id = serial_link_id;
+ 		serial_link->link_type = MAX9X_LINK_TYPE_GMSL2;
+-		serial_link->rx_freq_mhz = 6000;
++		serial_link->rx_freq_mhz = 3000; /* SG3S-ISX031C-GMSL2F (MAX96717F) is 3 Gbps only */
+ 		serial_link->tx_freq_mhz = 187;
+ 
+ 		des_video_pipe->serial_link_id = serial_link_id;
+ 		des_video_pipe->pipe_id = video_pipe_id;
+-		des_video_pipe->src_pipe_id = video_pipe_id;
++		des_video_pipe->src_pipe_id = des_src_stream;
+ 		des_video_pipe->num_maps = 3;
+ 		des_video_pipe->maps = devm_kzalloc(dev,
+ 					des_video_pipe->num_maps * sizeof(*des_video_pipe->maps), GFP_KERNEL);
+@@ -656,6 +669,52 @@
+ 	return 0;
+ }
+ 
++/*
++ * Hot-plug: keep links without a camera enabled, poll their lock state and
++ * (re)initialize the serializer when a camera is plugged in.
++ */
++static bool max9x_hotplug = true;
++module_param_named(hotplug, max9x_hotplug, bool, 0444);
++MODULE_PARM_DESC(hotplug, "Support plugging/unplugging cameras after the driver is loaded (default Y)");
++
++static unsigned int max9x_hotplug_poll_ms = 1000;
++module_param_named(hotplug_poll_ms, max9x_hotplug_poll_ms, uint, 0644);
++MODULE_PARM_DESC(hotplug_poll_ms, "Hot-plug link polling interval in ms (default 1000)");
++
++static void max9x_hotplug_work(struct work_struct *work);
++
++/*
++ * hotplug_status: one line per serial link, "<link> <state>":
++ *   connected     camera has nodes and is initialized
++ *   disconnected  camera has nodes but is unplugged
++ *   new           no nodes (absent at load) but a camera is plugged in now:
++ *                 reboot and load the driver again to use it
++ *   empty         no nodes and nothing plugged in
++ * Reports the poller's last state only, so reading it never touches hardware.
++ */
++static ssize_t hotplug_status_show(struct device *dev, struct device_attribute *attr,
++				   char *buf)
++{
++	struct max9x_common *common = max9x_client_to_common(to_i2c_client(dev));
++	int len = 0;
++
++	if (!common)
++		return -ENODEV;
++
++	for (int link_id = 0; link_id < common->num_serial_links; link_id++) {
++		struct max9x_serdes_serial_link *serial_link = &common->serial_link[link_id];
++		const char *state;
++
++		if (serial_link->remote.client)
++			state = serial_link->present ? "connected" : "disconnected";
++		else
++			state = serial_link->locked ? "new" : "empty";
++		len += sysfs_emit_at(buf, len, "%d %s\n", link_id, state);
++	}
++	return len;
++}
++static DEVICE_ATTR_RO(hotplug_status);
++
+ int max9x_common_init_i2c_client(struct max9x_common *common,
+ 	struct i2c_client *client,
+ 	const struct regmap_config *regmap_config,
+@@ -717,6 +776,7 @@
+ 		}
+ 	}
+ 
++	common->hw_present = true;
+ 	ret = max9x_verify_devid(common);
+ 	if (ret)
+ 		goto err_phys_map;
+@@ -808,6 +868,15 @@
+ 	if (ret)
+ 		goto err_enable;
+ 
++	if (common->type == MAX9X_DESERIALIZER && max9x_hotplug) {
++		if (device_create_file(dev, &dev_attr_hotplug_status))
++			dev_warn(dev, "Failed to create hotplug_status");
++		INIT_DELAYED_WORK(&common->hotplug_work, max9x_hotplug_work);
++		common->hotplug_running = true;
++		schedule_delayed_work(&common->hotplug_work,
++				      msecs_to_jiffies(max9x_hotplug_poll_ms));
++	}
++
+ 	dev_dbg(dev, "Probe successfully.");
+ 
+ 	goto err_phys_map;
+@@ -841,6 +910,12 @@
+ 
+ 	dev_dbg(common->dev, "Destroy");
+ 
++	if (common->hotplug_running) {
++		device_remove_file(common->dev, &dev_attr_hotplug_status);
++		cancel_delayed_work_sync(&common->hotplug_work);
++		common->hotplug_running = false;
++	}
++
+ 	max9x_disable_translations(common);
+ 
+ 	for (link_id = 0; link_id < common->num_serial_links; link_id++) {
+@@ -1236,6 +1311,12 @@
+ 			msleep(ms);
+ 		}
+ 		if (ms > RETRY_MS_MAX) {
++			if (common->type == MAX9X_DESERIALIZER && max9x_hotplug) {
++				dev_info(dev, "Serial-link %d: no camera detected, waiting for hot-plug",
++					 link_id);
++				common->serial_link[link_id].present = false;
++				continue;
++			}
+ 			dev_err(dev, "failed to enable link %d after multiple retries",
+ 				link_id);
+ 			goto err_disable;
+@@ -1245,10 +1326,15 @@
+ 			err = max9x_remap_serializers(common, link_id);
+ 			if (err) {
+ 				dev_err(dev, "failed to remap serializers on link %d", link_id);
++				if (max9x_hotplug) {
++					common->serial_link[link_id].present = false;
++					continue;
++				}
+ 				goto err_disable;
+ 			}
+ 		}
+ 
++		common->serial_link[link_id].present = true;
+ 		continue;
+ err_disable:
+ 		max9x_disable_serial_link(common, link_id);
+@@ -1270,6 +1356,194 @@
+ 	return 0;
+ }
+ 
++/*
++ * max9x_ser_reconnect() - Bring a serializer back after its camera was plugged
++ * in. The DES has already remapped it to its virtual address; everything the
++ * camera lost while unpowered is programmed again here.
++ */
++int max9x_ser_reconnect(struct max9x_common *common)
++{
++	struct device *dev = common->dev;
++	unsigned int link_id;
++	int ret;
++
++	ret = max9x_verify_devid(common);
++	if (ret)
++		return ret;
++
++	common->hw_present = true;
++
++	if (common->common_ops && common->common_ops->enable) {
++		ret = common->common_ops->enable(common);
++		if (ret)
++			goto err;
++	}
++
++	for (link_id = 0; link_id < common->num_serial_links; link_id++) {
++		if (!common->serial_link[link_id].enabled)
++			continue;
++		if (common->serial_link_ops && common->serial_link_ops->enable) {
++			ret = common->serial_link_ops->enable(common, link_id);
++			if (ret)
++				goto err;
++		}
++	}
++
++	ret = max9x_setup_translations(common);
++	if (ret)
++		goto err;
++
++	dev_info(dev, "Serializer initialized after hot-plug");
++	return 0;
++
++err:
++	common->hw_present = false;
++	dev_err(dev, "Serializer hot-plug init failed: %d", ret);
++	return ret;
++}
++EXPORT_SYMBOL(max9x_ser_reconnect);
++
++/* max9x_ser_disconnect() - The camera on this serializer was unplugged. */
++void max9x_ser_disconnect(struct max9x_common *common)
++{
++	common->hw_present = false;
++}
++EXPORT_SYMBOL(max9x_ser_disconnect);
++
++/*
++ * max9x_hotplug_remap() - Move a freshly powered serializer from its default
++ * address to the address its i2c client was registered with. Done through
++ * the link's own mux channel: the serializer client already owns the virtual
++ * address on that channel, so the probe-time path on the parent bus would
++ * collide with it.
++ */
++static int max9x_hotplug_remap(struct max9x_common *common, unsigned int link_id,
++			       struct max9x_common *ser)
++{
++	const struct regmap_config regmap_config = {
++		.reg_bits = 16,
++		.val_bits = 8,
++	};
++	struct max9x_serdes_serial_link *serial_link = &common->serial_link[link_id];
++	struct i2c_adapter *adap = common->muxc->adapter[link_id];
++	unsigned int phys_addr, virt_addr, val;
++	struct i2c_client *phys_client;
++	struct regmap *phys_map;
++	int ret;
++
++	if (!adap || !serial_link->remote.pdata)
++		return -ENODEV;
++
++	phys_addr = serial_link->remote.pdata->phys_addr;
++	virt_addr = ser->client->addr;
++
++	/* Already answering at its virtual address (e.g. it never lost power) */
++	if (!regmap_read(ser->map, MAX9X_DEV_ID, &val))
++		return 0;
++
++	if (!phys_addr || phys_addr == virt_addr)
++		return -ENODEV;
++
++	phys_client = i2c_new_dummy_device(adap, phys_addr);
++	if (IS_ERR(phys_client))
++		return PTR_ERR(phys_client);
++
++	phys_map = regmap_init_i2c(phys_client, &regmap_config);
++	if (IS_ERR(phys_map)) {
++		ret = PTR_ERR(phys_map);
++		goto out_client;
++	}
++
++	ret = regmap_read_retry(phys_map, MAX9X_DEV_ID, &val);
++	if (ret) {
++		dev_warn(common->dev, "Serial-link %d: serializer not answering at 0x%02x",
++			 link_id, phys_addr);
++		goto out_map;
++	}
++
++	dev_info(common->dev, "Serial-link %d: remap serializer 0x%02x -> 0x%02x",
++		 link_id, phys_addr, virt_addr);
++	ret = regmap_write_retry(phys_map, 0x00, (virt_addr & 0x7f) << 1);
++	if (ret)
++		goto out_map;
++
++	usleep_range(1000, 1050);
++	ret = regmap_read_retry(ser->map, MAX9X_DEV_ID, &val);
++
++out_map:
++	regmap_exit(phys_map);
++out_client:
++	i2c_unregister_device(phys_client);
++	return ret;
++}
++
++/*
++ * max9x_hotplug_work() - DES link poller. A link must report lock on two
++ * consecutive polls before its camera is initialized, to ride out connector
++ * bounce while a cable is being plugged in.
++ */
++static void max9x_hotplug_work(struct work_struct *work)
++{
++	struct max9x_common *common =
++		container_of(to_delayed_work(work), struct max9x_common, hotplug_work);
++	struct device *dev = common->dev;
++	unsigned int link_id;
++
++	for (link_id = 0; link_id < common->num_serial_links; link_id++) {
++		struct max9x_serdes_serial_link *serial_link = &common->serial_link[link_id];
++		struct max9x_common *ser;
++		bool locked = false;
++		int ret;
++
++		if (!serial_link->enabled || !common->serial_link_ops ||
++		    !common->serial_link_ops->get_locked)
++			continue;
++
++		/* Reads a DES status register only */
++		if (common->serial_link_ops->get_locked(common, link_id, &locked))
++			continue;
++		serial_link->locked = locked;
++
++		/* No nodes for this link (absent at load): just report it */
++		if (!serial_link->remote.client)
++			continue;
++
++		ser = max9x_client_to_common(serial_link->remote.client);
++		if (!ser)
++			continue;
++
++		if (!locked) {
++			serial_link->lock_count = 0;
++			if (serial_link->present) {
++				serial_link->present = false;
++				max9x_ser_disconnect(ser);
++				dev_info(dev, "Serial-link %d: camera disconnected", link_id);
++			}
++			continue;
++		}
++
++		if (serial_link->present || ++serial_link->lock_count < 2)
++			continue;
++
++		dev_info(dev, "Serial-link %d: camera detected, initializing", link_id);
++
++		ret = max9x_hotplug_remap(common, link_id, ser);
++		if (!ret)
++			ret = max9x_ser_reconnect(ser);
++		if (ret) {
++			dev_warn(dev, "Serial-link %d: camera init failed (%d), will retry",
++				 link_id, ret);
++			serial_link->lock_count = 0;
++			continue;
++		}
++
++		serial_link->present = true;
++		dev_info(dev, "Serial-link %d: camera connected", link_id);
++	}
++
++	schedule_delayed_work(&common->hotplug_work, msecs_to_jiffies(max9x_hotplug_poll_ms));
++}
++
+ static void max9x_des_s_csi_link(struct max9x_common *common,
+ 				 unsigned int serial_link_id, int enable)
+ {
+@@ -1383,6 +1657,10 @@
+ 			sink_pad);
+ 		return -EINVAL;
+ 	}
++	if (enable && !common->serial_link[rxport].present) {
++		dev_err(common->dev, "Serial-link %d: camera not connected", rxport);
++		return -ENXIO;
++	}
+ 	if (enable)
+ 		max9x_des_s_csi_link(common, rxport, enable);
+ 
+@@ -1403,6 +1681,11 @@
+ static int _max9x_ser_set_stream(struct max9x_common *common, u32 sink_pad,
+ 				 u32 sink_stream, int enable)
+ {
++	if (enable && !common->hw_present) {
++		dev_err(common->dev, "Camera not connected");
++		return -ENXIO;
++	}
++
+ 	return _max9x_s_remote_stream(common, sink_pad, sink_stream, enable);
+ }
+ 
+@@ -1602,13 +1885,23 @@
+ 			media_entity_to_v4l2_subdev(remote_pad->entity), pad,
+ 			get_frame_desc, remote_pad->index, &source_desc);
+ 		if (ret) {
++			/*
++			 * DES: one link without a working camera (e.g. a sensor that
++			 * failed to register) must not block the streams of the others.
++			 */
++			if (common->type == MAX9X_DESERIALIZER) {
++				dev_dbg(common->dev, "Skipping sink pad %u: no remote frame desc (%d)",
++					route->sink_pad, ret);
++				ret = 0;
++				continue;
++			}
+ 			dev_err(common->dev,
+ 				"Failed to get sink pad %u remote frame desc!",
+ 				route->sink_pad);
+ 			goto out_unlock;
+ 		}
+ 
+-		struct v4l2_mbus_frame_desc_entry *source_desc_entry;
++		struct v4l2_mbus_frame_desc_entry *source_desc_entry = NULL;
+ 
+ 		for (int i = 0; i < source_desc.num_entries; i++) {
+ 			if (source_desc.entry[i].stream == route->sink_stream) {
+@@ -1617,6 +1910,10 @@
+ 			}
+ 		}
+ 		if (!source_desc_entry) {
++			if (common->type == MAX9X_DESERIALIZER) {
++				ret = 0;
++				continue;
++			}
+ 			ret = -EPIPE;
+ 			dev_err(common->dev,
+ 				"Failed to get source desc entry for pad: %u, stream: %u",
+@@ -1692,31 +1989,45 @@
+ 	return 0;
+ }
+ 
++/*
++ * Userspace cannot change routes without the streams API, so the default
++ * deserializer routing is set here: serial link i -> CSI output 0, stream i.
++ * The stream number is also the CSI-2 virtual channel (see get_frame_desc).
++ */
++#define MAX9X_MAX_DES_ROUTES 4
++static unsigned int des_num_routes = MAX9X_MAX_DES_ROUTES;
++module_param(des_num_routes, uint, 0444);
++MODULE_PARM_DESC(des_num_routes, "Serial links routed to CSI output 0 as streams 0..n-1 (default 4)");
++
+ static int max9x_init_state(struct v4l2_subdev *sd,
+ 			    struct v4l2_subdev_state *state)
+ {
+ 	struct max9x_common *common = max9x_sd_to_common(sd);
+ 
+-	struct v4l2_subdev_route des_routes[] = {
+-		{
+-			.sink_pad = 5,
+-			.sink_stream = 0,
+-			.source_pad = 0,
+-			.source_stream = 0,
+-			.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
+-		},
+-	};
++	struct v4l2_subdev_route des_routes[MAX9X_MAX_DES_ROUTES] = {};
++	unsigned int num_des_routes = min3(des_num_routes, (unsigned int)common->num_serial_links,
++					   (unsigned int)MAX9X_MAX_DES_ROUTES);
++
++	for (unsigned int i = 0; i < num_des_routes; i++) {
++		des_routes[i].sink_pad = common->num_csi_links + i;
++		des_routes[i].sink_stream = 0;
++		des_routes[i].source_pad = 0;
++		des_routes[i].source_stream = i;
++		des_routes[i].flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE;
++	}
++
+ 	struct v4l2_subdev_route ser_routes[] = {
+ 		{
+ 			.sink_pad = 0,
+ 			.sink_stream = 0,
+-			.source_pad = 2,
++			/* serial pad follows the CSI pads: 2 on MAX9295, 1 on MAX96717 */
++			.source_pad = common->num_csi_links,
+ 			.source_stream = 0,
+ 			.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
+ 		},
+ 	};
+ 	struct v4l2_subdev_krouting des_routing = {
+-		.num_routes = ARRAY_SIZE(des_routes),
++		.num_routes = num_des_routes,
+ 		.routes = des_routes,
+ 	};
+ 	struct v4l2_subdev_krouting ser_routing = {
+@@ -1767,6 +2078,14 @@
+ 
+ 				WARN_ON(ser_pdata->num_serial_links < 1);
+ 
++				/*
++				 * No camera on this link at load time: no nodes are created.
++				 * The link stays enabled so the hot-plug poller can report a
++				 * newly plugged camera ("new", reboot needed to use it).
++				 */
++				if (!common->serial_link[link_id].present)
++					continue;
++
+ 				ser_pdata->serial_links[0].des_client = common->client;
+ 				ser_pdata->serial_links[0].des_link_id = link_id;
+ 				/*
+@@ -1790,7 +2109,8 @@
+ 					dev_err(dev, "Failure registering serializer %s (0x%02x)",
+ 						subdev_pdata->board_info.type,
+ 						subdev_pdata->board_info.addr);
+-					return PTR_ERR(subdev);
++					/* Keep the other links usable */
++					continue;
+ 				}
+ 
+ 				dev_dbg(dev, "Registered serializer %s (0x%02x)",
+@@ -1867,7 +2187,7 @@
+ 							"Failure registering sensor %s (0x%02x)",
+ 							subdev_pdata->board_info.type,
+ 							subdev_pdata->board_info.addr);
+-						return PTR_ERR(subdev);
++						continue;
+ 					}
+ 
+ 					dev_dbg(dev, "Registered sensor %s (0x%02x)",
+@@ -2100,6 +2420,10 @@
+ 
+ 	serial_link = &common->serial_link[link_id];
+ 
++	/* Absent serializer: configured later by max9x_ser_reconnect() */
++	if (common->type == MAX9X_SERIALIZER && !common->hw_present)
++		return 0;
++
+ 	if (!serial_link->regulator_enabled) {
+ 		if (!IS_ERR_OR_NULL(serial_link->poc_regulator)) {
+ 			ret = regulator_enable(serial_link->poc_regulator);
+@@ -2289,7 +2613,7 @@
+ 	struct device *dev = common->dev;
+ 	unsigned int serial_link_id = serial_link_pdata->link_id;
+ 
+-	if (serial_link_id > common->num_serial_links) {
++	if (serial_link_id >= common->num_serial_links) {
+ 		dev_err(dev, "Serial link pdata: Invalid link id");
+ 		return -EINVAL;
+ 	}
+@@ -2325,11 +2649,18 @@
+ 	unsigned int max_maps;
+ 	unsigned int max_data_types;
+ 
+-	if (serial_link_id > common->num_serial_links) {
++	/*
++	 * The generic serializer pdata numbers pipes/CSI ports for MAX9295.
++	 * A serializer with a single pipe and CSI port (MAX96717) only has index 0.
++	 */
++	if (common->type == MAX9X_SERIALIZER && common->num_video_pipes == 1)
++		pipe_id = 0;
++
++	if (serial_link_id >= common->num_serial_links) {
+ 		dev_err(dev, "Video pdata: Invalid serial link id");
+ 		return -EINVAL;
+ 	}
+-	if (pipe_id > common->num_video_pipes) {
++	if (pipe_id >= common->num_video_pipes) {
+ 		dev_err(dev, "Video pdata: Invalid video pipe id");
+ 		return -EINVAL;
+ 	}
+@@ -2387,7 +2718,7 @@
+ 			return -ENOMEM;
+ 		}
+ 
+-		pipe->config.src_csi = video_pipe_pdata->src_csi_id;
++		pipe->config.src_csi = common->num_csi_links == 1 ? 0 : video_pipe_pdata->src_csi_id;
+ 
+ 		for (unsigned int i = 0; i < video_pipe_pdata->num_data_types; i++) {
+ 			pipe->config.data_type[i] = video_pipe_pdata->data_types[i];
+@@ -2403,7 +2734,10 @@
+ {
+ 	unsigned int csi_link_id = csi_link_pdata->link_id;
+ 
+-	if (csi_link_id > common->num_csi_links) {
++	if (common->type == MAX9X_SERIALIZER && common->num_csi_links == 1)
++		csi_link_id = 0;
++
++	if (csi_link_id >= common->num_csi_links) {
+ 		dev_err(common->dev, "CSI link pdata: Invalid link id");
+ 		return -EINVAL;
+ 	}
+@@ -2452,7 +2786,7 @@
+ 	int ret = 0;
+ 	unsigned long timeout = jiffies + msecs_to_jiffies(10000);
+ 
+-	if (unlikely(chan_id > common->num_serial_links))
++	if (unlikely(chan_id >= common->num_serial_links))
+ 		return -EINVAL;
+ 
+ 	do {
+@@ -2485,7 +2819,7 @@
+ 	struct max9x_common *common = i2c_mux_priv(muxc);
+ 	int ret = 0;
+ 
+-	if (unlikely(chan_id > common->num_serial_links))
++	if (unlikely(chan_id >= common->num_serial_links))
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&common->isolate_mutex);
+@@ -2560,7 +2894,8 @@
+ 
+ ssize_t max9x_link_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+-	struct max9x_common *common = dev_get_drvdata(dev);
++	/* clientdata holds the v4l2_subdev, not max9x_common */
++	struct max9x_common *common = max9x_client_to_common(to_i2c_client(dev));
+ 	int link;
+ 	int ret;
+ 	bool locked;
+@@ -2592,7 +2927,7 @@
+ 	 * Translation is currently only supported on serializer side
+ 	 * (translating requests from SOC to remote sensor module)
+ 	 */
+-	if (common->type != MAX9X_SERIALIZER)
++	if (common->type != MAX9X_SERIALIZER || !common->hw_present)
+ 		return 0;
+ 
+ 	struct max9x_pdata *pdata = common->dev->platform_data;

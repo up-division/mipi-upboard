@@ -1,0 +1,57 @@
+--- a/acpi/ipu-acpi-pdata.c
++++ b/acpi/ipu-acpi-pdata.c
+@@ -2,6 +2,9 @@
+ /*
+  * Copyright (c) 2016-2026 Intel Corporation.
+  *
++ * Modified 2026 by AAEON Technology Inc. for UP Xtreme PTL (IPU7, MAX96724 + ISX031):
++ * build without the LT6911UXE sensor driver.
++ *
+  * This program is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU General Public License version
+  * 2 as published by the Free Software Foundation.
+@@ -542,7 +545,7 @@
+ 		serdes_info.deser_num++;
+ }
+ 
+-#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || IS_ENABLED(CONFIG_VIDEO_LT6911UXE)
++#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || 0
+ static void set_lt_gpio(struct control_logic_data *ctl_data, struct sensor_platform_data **pdata,
+ 			bool is_dummy)
+ {
+@@ -761,7 +764,7 @@
+ 		pdata->i2c_slave_address = addr;
+ 
+ 		/* gpio */
+-#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || IS_ENABLED(CONFIG_VIDEO_LT6911UXE)
++#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || 0
+ 		if (!strcmp(sensor_name, LT6911UXC_NAME) || !strcmp(sensor_name, LT6911UXE_NAME))
+ 			set_lt_gpio(ctl_data, &pdata, is_dummy);
+ 		else
+@@ -854,7 +857,7 @@
+ 	serdes_info.sensor_dt = sensor_dt;
+ }
+ 
+-#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || IS_ENABLED(CONFIG_VIDEO_LT6911UXE)
++#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || 0
+ static int populate_dummy(struct device *dev,
+ 			const char *sensor_name,
+ 			const char *hid_name,
+@@ -927,7 +930,7 @@
+ 			return -1;
+ 		}
+ 
+-#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || IS_ENABLED(CONFIG_VIDEO_LT6911UXE)
++#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || 0
+ 		/* LT use LT Control Logic type */
+ 		if (!strcmp(sensor_name, LT6911UXC_NAME) ||
+ 		    !strcmp(sensor_name, LT6911UXE_NAME)) {
+@@ -985,7 +988,7 @@
+ 	update_pdata(dev, *sensor_sd, connect);
+ 
+ 	/* Lontium specific */
+-#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || IS_ENABLED(CONFIG_VIDEO_LT6911UXE)
++#if IS_ENABLED(CONFIG_VIDEO_LT6911UXC) || 0
+ 	if (!strcmp(sensor_name, LT6911UXC_NAME) || !strcmp(sensor_name, LT6911UXE_NAME)) {
+ 		if (cam_data->pprval != cam_data->link) {
+ 			ret = populate_dummy(dev, sensor_name, hid_name, cam_data, ctl_data, connect,

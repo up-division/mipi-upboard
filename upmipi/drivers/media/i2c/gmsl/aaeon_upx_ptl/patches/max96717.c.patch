@@ -1,0 +1,247 @@
+--- a/max9x/max96717.c
++++ b/max9x/max96717.c
+@@ -4,6 +4,10 @@
+  * Copyright (c) 2022, D3 Engineering.  All rights reserved.
+  * Copyright (c) 2023, Define Design Deploy Corp.  All rights reserved.
+  *
++ * Modified 2026 by AAEON Technology Inc. for UP Xtreme PTL (IPU7, MAX96724 + ISX031):
++ * data type limits, I2C address translation, GPIO caching across
++ * re-plug, and no fixed gpiochip label (one chip per serializer).
++ *
+  * This program is free software; you can redistribute it and/or modify it
+  * under the terms and conditions of the GNU General Public License,
+  * version 2, as published by the Free Software Foundation.
+@@ -28,6 +32,8 @@
+ #include <linux/i2c-mux.h>
+ #include <linux/regmap.h>
+ #include <linux/sysfs.h>
++
++#include "regmap-retry.h"
+ #include <linux/slab.h>
+ 
+ #include "max96717.h"
+@@ -71,13 +77,84 @@
+ 	.disable = max96717_disable_serial_link,
+ };
+ 
+-static struct max9x_translation_ops max96717_translation_ops;
++static int max96717_add_translate_addr(struct max9x_common *common,
++				       unsigned int i2c_id, unsigned int virt_addr, unsigned int phys_addr);
++static int max96717_remove_translate_addr(struct max9x_common *common,
++					  unsigned int i2c_id, unsigned int virt_addr, unsigned int phys_addr);
++
++static struct max9x_translation_ops max96717_translation_ops = {
++	.add = max96717_add_translate_addr,
++	.remove = max96717_remove_translate_addr,
++};
++
++static int max96717_add_translate_addr(struct max9x_common *common,
++				       unsigned int i2c_id, unsigned int virt_addr, unsigned int phys_addr)
++{
++	struct device *dev = common->dev;
++	struct regmap *map = common->map;
++	unsigned int alias;
++	unsigned int src;
++	int ret;
++
++	/* MAX96717 only has the main I2C port */
++	if (i2c_id != 0)
++		return -EINVAL;
++
++	for (alias = 0; alias < MAX96717_NUM_ALIASES; alias++) {
++		TRY(ret, regmap_read_retry(map, MAX96717_I2C_SRC(alias), &src));
++
++		src = FIELD_GET(MAX96717_I2C_SRC_FIELD, src);
++		if (src == virt_addr || src == 0) {
++			dev_dbg(dev, "SRC %02x = %02x, DST %02x = %02x",
++				MAX96717_I2C_SRC(alias), virt_addr,
++				MAX96717_I2C_DST(alias), phys_addr);
++			TRY(ret, regmap_write_retry(map, MAX96717_I2C_DST(alias),
++					      MAX9X_FIELD_PREP(MAX96717_I2C_DST_FIELD, phys_addr))
++			);
++
++			TRY(ret, regmap_write_retry(map, MAX96717_I2C_SRC(alias),
++					      MAX9X_FIELD_PREP(MAX96717_I2C_SRC_FIELD, virt_addr))
++			);
++			return 0;
++		}
++	}
++
++	dev_err(dev, "No free I2C alias for 0x%02x", virt_addr);
++	return -ENOSPC;
++}
++
++static int max96717_remove_translate_addr(struct max9x_common *common,
++					  unsigned int i2c_id, unsigned int virt_addr, unsigned int phys_addr)
++{
++	struct regmap *map = common->map;
++	unsigned int alias;
++	unsigned int src;
++	int ret;
++
++	if (i2c_id != 0)
++		return -EINVAL;
++
++	for (alias = 0; alias < MAX96717_NUM_ALIASES; alias++) {
++		TRY(ret, regmap_read_retry(map, MAX96717_I2C_SRC(alias), &src));
++		src = FIELD_GET(MAX96717_I2C_SRC_FIELD, src);
++		if (src == virt_addr) {
++			return regmap_write_retry(map, MAX96717_I2C_DST(alias),
++					    MAX9X_FIELD_PREP(MAX96717_I2C_DST_FIELD, 0));
++		}
++	}
++
++	return 0;
++}
+ 
+ static struct max9x_common *from_gpio_chip(struct gpio_chip *chip)
+ {
+ 	return container_of(chip, struct max9x_common, gpio_chip);
+ }
+ 
++/*
++ * GPIO state is cached so it can be reported while the camera is unplugged
++ * and replayed by max96717_enable() once it is plugged in again.
++ */
+ static int max96717_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
+ {
+ 	struct max9x_common *common = from_gpio_chip(chip);
+@@ -85,6 +162,10 @@
+ 	unsigned int val;
+ 	int ret;
+ 
++	if (!common->hw_present)
++		return test_bit(offset, &common->gpio_out_mask) ?
++			GPIO_LINE_DIRECTION_OUT : GPIO_LINE_DIRECTION_IN;
++
+ 	ret = regmap_read(map, MAX96717_GPIO_A(offset), &val);
+ 	if (ret)
+ 		return ret;
+@@ -98,6 +179,10 @@
+ 	struct max9x_common *common = from_gpio_chip(chip);
+ 	struct regmap *map = common->map;
+ 
++	clear_bit(offset, &common->gpio_out_mask);
++	if (!common->hw_present)
++		return 0;
++
+ 	return regmap_update_bits(map, MAX96717_GPIO_A(offset),
+ 		MAX96717_GPIO_A_OUT_DIS_FIELD,
+ 		MAX9X_FIELD_PREP(MAX96717_GPIO_A_OUT_DIS_FIELD, 1U));
+@@ -110,6 +195,11 @@
+ 	unsigned int mask = 0;
+ 	unsigned int val;
+ 
++	set_bit(offset, &common->gpio_out_mask);
++	assign_bit(offset, &common->gpio_val_mask, value);
++	if (!common->hw_present)
++		return 0;
++
+ 	mask = MAX96717_GPIO_A_OUT_DIS_FIELD | MAX96717_GPIO_A_OUT_FIELD |
+ 		MAX96717_GPIO_A_RX_EN_FIELD;
+ 
+@@ -130,6 +220,9 @@
+ 	unsigned int val;
+ 	int ret;
+ 
++	if (!common->hw_present)
++		return test_bit(offset, &common->gpio_val_mask);
++
+ 	ret = regmap_read(map, MAX96717_GPIO_A(offset), &val);
+ 	if (ret)
+ 		return ret;
+@@ -143,6 +236,10 @@
+ 	struct max9x_common *common = from_gpio_chip(chip);
+ 	struct regmap *map = common->map;
+ 
++	assign_bit(offset, &common->gpio_val_mask, value);
++	if (!common->hw_present)
++		return;
++
+ 	regmap_update_bits(map, MAX96717_GPIO_A(offset),
+ 		MAX96717_GPIO_A_OUT_FIELD,
+ 		MAX9X_FIELD_PREP(MAX96717_GPIO_A_OUT_FIELD, (value == 0 ? 0U : 1U)));
+@@ -153,6 +250,10 @@
+ 	struct max9x_common *common = from_gpio_chip(chip);
+ 	struct regmap *map = common->map;
+ 
++	assign_bit(offset, &common->gpio_val_mask, value);
++	if (!common->hw_present)
++		return 0;
++
+ 	return regmap_update_bits(map, MAX96717_GPIO_A(offset),
+ 		MAX96717_GPIO_A_OUT_FIELD,
+ 		MAX9X_FIELD_PREP(MAX96717_GPIO_A_OUT_FIELD, (value == 0 ? 0U : 1U)));
+@@ -179,8 +280,10 @@
+ 	dev_dbg(dev, "gpio_chip label is %s, dev_name is %s",
+ 		common->gpio_chip.label, dev_name(dev));
+ 
+-	// Functions
+-	common->gpio_chip.label = MAX96717_NAME;
++	/*
++	 * Keep the per-device label chosen above: sensors look up their reset/fsin
++	 * lines by this label, so a shared name made every sensor hit the first chip.
++	 */
+ 	common->gpio_chip.parent = dev;
+ 	common->gpio_chip.get_direction = max96717_gpio_get_direction;
+ 	common->gpio_chip.direction_input = max96717_gpio_direction_input;
+@@ -340,6 +443,8 @@
+ 		return MAX96717_NUM_MIPI_MAPS;
+ 	case MAX9X_CSI_LINK:
+ 		return MAX96717_NUM_CSI_LINKS;
++	case MAX9X_DATA_TYPES:
++		return MAX96717_NUM_DATA_TYPES;
+ 	default:
+ 		break;
+ 	}
+@@ -438,7 +543,7 @@
+ 
+ 	ret = of_property_read_u32(node, "fsync-tx-id", &deserializer_tx_id);
+ 	// Not necessarily problematic, no frame sync tx found
+-	if (ret == -ENODATA || ret == -EINVAL) {
++	if (ret == -ENODATA || ret == -EINVAL || ret == -ENOSYS) {
+ 		dev_info(dev, "Frame sync GPIO tx id not found");
+ 		return 0;
+ 	}
+@@ -467,7 +572,7 @@
+ 	int ret, datatype;
+ 
+ 	ret = of_property_read_u32(node, "data-type", &datatype);
+-	if (ret == -ENODATA || ret == -EINVAL) {
++	if (ret == -ENODATA || ret == -EINVAL || ret == -ENOSYS) {
+ 		dev_dbg(dev, "Data-type not found not filtering");
+ 		return regmap_write(map, MAX96717_FRONTTOP_16, 0);
+ 	}
+@@ -491,10 +596,28 @@
+ 	struct device *dev = common->dev;
+ 	int ret;
+ 
+-	dev_dbg(dev, "setup gpio");
+-	ret = max96717_setup_gpio(common);
+-	if (ret)
+-		return ret;
++	/* The gpio_chip is registered once; it survives camera unplug/replug */
++	if (!common->gpio_chip_added) {
++		dev_dbg(dev, "setup gpio");
++		ret = max96717_setup_gpio(common);
++		if (ret)
++			return ret;
++		common->gpio_chip_added = true;
++	}
++
++	/* No camera yet: max9x_ser_reconnect() calls this again after hot-plug */
++	if (!common->hw_present)
++		return 0;
++
++	/* Restore output lines (e.g. sensor reset) lost while the camera was unpowered */
++	for (unsigned int line = 0; line < MAX96717_NUM_GPIO; line++) {
++		if (!test_bit(line, &common->gpio_out_mask))
++			continue;
++		ret = max96717_gpio_direction_output(&common->gpio_chip, line,
++						     test_bit(line, &common->gpio_val_mask));
++		if (ret)
++			return ret;
++	}
+ 
+ 	dev_dbg(dev, "setup datatype");
+ 	ret = max96717_get_datatype(common);
