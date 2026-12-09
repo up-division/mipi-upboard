@@ -115,15 +115,24 @@ def main():
         loop.quit()
         return False
 
+    # GLibUnix.signal_add (PyGObject 3.50+) replaces GLib.unix_signal_add, but
+    # some builds expose the GLibUnix module without the function, so test for
+    # the function itself and keep a plain signal handler as the last resort.
+    signal_add = None
     try:
         gi.require_version("GLibUnix", "2.0")
         from gi.repository import GLibUnix
 
-        signal_add = GLibUnix.signal_add
+        signal_add = getattr(GLibUnix, "signal_add", None)
     except (ImportError, ValueError):
-        signal_add = GLib.unix_signal_add  # PyGObject without GLibUnix
+        pass
+    if signal_add is None:
+        signal_add = getattr(GLib, "unix_signal_add", None)
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal_add(GLib.PRIORITY_DEFAULT, sig, on_signal)
+        if signal_add is not None:
+            signal_add(GLib.PRIORITY_DEFAULT, sig, on_signal)
+        else:
+            signal.signal(sig, lambda *_: GLib.idle_add(on_signal))
 
     if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
         print(f"ERROR: {args.label or args.device}: cannot start the pipeline", file=sys.stderr)
